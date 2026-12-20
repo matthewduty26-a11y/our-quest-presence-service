@@ -1,0 +1,20 @@
+{
+  "name": "our-quest-presence-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Our Quest town presence server — ONE pinned Colyseus 'town' room: real visitors see each other walking, with character names and wave/dance/talk reactions. STAGED LOCALLY ONLY (2026-12-16) — not deployed, no hosting purchased.",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node test-clients.js",
+    "test:pinning": "node test-pinning.js"
+  },
+  "dependencies": {
+    "@colyseus/schema": "^4.0.7",
+    "@colyseus/sdk": "^0.17.43",
+    "colyseus": "^0.17.0",
+    "express": "^4.21.2"
+  },
+  "engines": { "node": ">=18" }
+}
