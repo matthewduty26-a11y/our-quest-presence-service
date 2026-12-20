@@ -1,0 +1,15 @@
+# Our Quest — Presence service (Render Blueprint)
+# Matthew approved the Render route 2026-12-20 (~$7/mo Starter, always-on).
+# Free tier is NOT acceptable here: it sleeps after 15 min idle and presence
+# would be down for the first visitor of every quiet stretch.
+services:
+  - type: web
+    name: our-quest-presence
+    env: node
+    plan: starter
+    buildCommand: npm install
+    startCommand: node index.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
