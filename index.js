@@ -44,7 +44,7 @@ const MAX_WALKERS = 200;        // one town, one room — cap is a full-town cap
 const BOUNDARY_M = 0.8;         // personal boundary, ON (Matthew's ruling)
 const PATCH_MS = 50;            // state sync rate: 20 Hz
 const MOVE_MSG_PER_SEC = 40;    // per-client move rate limit (clients send ~15 Hz)
-const TOWN_BOUNDS = { x: 45, zMin: -120, zMax: 48, yMax: 14 };
+const TOWN_BOUNDS = { x: 45, zMin: -120, zMax: 48, yMax: 60 };
 
 class Walker extends Schema {}
 defineTypes(Walker, {
