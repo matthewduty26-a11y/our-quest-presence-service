@@ -33,10 +33,32 @@
 //
 // Run:  node index.js        (PORT env, default 2567)
 // =====================================================================
+//
+// SIX-WAY CALL SIGNALING (added 2026-12-21, Matthew's order — "six-way
+// video... find out and put it live if you can"):
+//   A second room type, "call", is the WebRTC signaling post office for
+//   Lantern Call's real six-way video. It carries NO media and keeps NO
+//   state beyond who is in which call right now:
+//     - Clients joinOrCreate("call", { code, name }). Rooms are grouped
+//       by the call code (filterBy) — everybody who enters the same code
+//       lands in the same call, up to MAX_CALLERS (6). A 7th join is
+//       refused by matchmaking; the client says the call is full.
+//     - The room broadcasts a "roster" ({peers:[{id,name}]}) on every
+//       join/leave, so each phone knows exactly who to connect to.
+//     - A client sends "signal" { to, data:{type:"offer"|"answer"|"ice",
+//       ... } and the room relays it ONLY to that one peer, stamped with
+//       the sender's sessionId. Offers/answers/ICE then set up direct
+//       peer-to-peer media between the phones (public STUN, no TURN —
+//       some strict networks cannot connect direct; the client says so
+//       honestly instead of pretending).
+//   Call rooms auto-dispose when empty. Nothing is recorded, nobody is
+//   invented: a call exists only while real people are in it.
+// =====================================================================
 
 const http = require("http");
 const express = require("express");
 const { Server, Room, matchMaker } = require("colyseus");
+const { WebSocketTransport } = require("@colyseus/ws-transport");
 const { Schema, MapSchema, defineTypes } = require("@colyseus/schema");
 
 const PORT = process.env.PORT || 2567;
@@ -195,6 +217,84 @@ class TownRoom extends Room {
   }
 }
 
+/* ---------------- Six-way call signaling room ---------------- */
+const MAX_CALLERS = 6;          // six-way means six — the 7th join is refused
+const SIGNAL_MAX_CHARS = 65536; // one SDP blob is a few KB; this is generous
+const SIGNAL_TYPES = { offer: 1, answer: 1, ice: 1 };
+let liveCallRooms = 0;
+
+function callCode(v) {
+  return (typeof v === "string" ? v : "").toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 24);
+}
+function callName(v) {
+  return (typeof v === "string" && v.trim()) ? v.trim().slice(0, 32) : "Guest";
+}
+
+class CallRoom extends Room {
+  onCreate(options) {
+    this.code = callCode(options && options.code);
+    this.maxClients = MAX_CALLERS;
+    this.peers = new Map();    // sessionId -> display name
+    this._clients = new Map(); // sessionId -> client (signal relay targets)
+    this._sigWindows = new Map();
+    liveCallRooms++;
+
+    this.onMessage("hello", (client) => {
+      // A client asks for the roster again right after it has its
+      // message handlers registered (the join broadcast can beat them).
+      const peers = [];
+      this.peers.forEach((name, id) => peers.push({ id, name }));
+      this.send(client, "roster", { peers });
+    });
+
+    this.onMessage("signal", (client, msg) => {
+      if (!msg || typeof msg.to !== "string" || msg.to === client.sessionId) return;
+      const target = this._clients.get(msg.to);
+      if (!target) return; // only people in this call can be signaled
+      const data = msg.data;
+      if (!data || typeof data !== "object" || !SIGNAL_TYPES[data.type]) return;
+      let size = 0;
+      try { size = JSON.stringify(data).length; } catch (e) { return; }
+      if (size > SIGNAL_MAX_CHARS) return;
+      // Rate limit: ICE bursts are dozens of messages, never hundreds.
+      const now = Date.now();
+      let win = this._sigWindows.get(client.sessionId);
+      if (!win || now - win.t >= 10000) { win = { t: now, n: 0 }; this._sigWindows.set(client.sessionId, win); }
+      if (++win.n > 240) return;
+      target.send("signal", { from: client.sessionId, data });
+    });
+
+    console.log(`[call] room created (code "${this.code || "(none)"}") id=${this.roomId}`);
+  }
+
+  _sendRoster() {
+    const peers = [];
+    this.peers.forEach((name, id) => peers.push({ id, name }));
+    this.broadcast("roster", { peers });
+  }
+
+  onJoin(client, options) {
+    this._clients.set(client.sessionId, client);
+    this.peers.set(client.sessionId, callName(options && options.name));
+    this._sendRoster();
+    console.log(`[call] join ${client.sessionId} "${this.peers.get(client.sessionId)}" code "${this.code}" — ${this.peers.size} on the call`);
+  }
+
+  onLeave(client) {
+    const name = this.peers.get(client.sessionId);
+    this.peers.delete(client.sessionId);
+    this._clients.delete(client.sessionId);
+    this._sigWindows.delete(client.sessionId);
+    this._sendRoster();
+    console.log(`[call] leave ${client.sessionId} "${name || "?"}" code "${this.code}" — ${this.peers.size} on the call`);
+  }
+
+  onDispose() {
+    liveCallRooms--;
+    console.log(`[call] room disposed (code "${this.code}") id=${this.roomId}`);
+  }
+}
+
 const app = express();
 app.use((_req, res, next) => { // the town page is served from another origin
   res.set("Access-Control-Allow-Origin", "*");
@@ -206,6 +306,7 @@ app.get("/health", (_req, res) => res.json({
   room: "town",
   roomId: pinnedRoom ? pinnedRoom.roomId : null,
   walkers: pinnedRoom && pinnedRoom.state ? pinnedRoom.state.walkers.size : 0,
+  callRooms: liveCallRooms,
 }));
 app.get("/room", (_req, res) => {
   if (!pinnedRoom) { res.status(503).json({ ok: false, error: "town room not ready" }); return; }
@@ -213,8 +314,17 @@ app.get("/room", (_req, res) => {
 });
 
 const httpServer = http.createServer(app);
-const gameServer = new Server({ server: httpServer });
+// maxPayload: Colyseus 0.17's transport defaults to 4 KB per WebSocket
+// frame — fine for town walker moves, but a single WebRTC offer (SDP is
+// routinely 5–30 KB) would be killed mid-flight ("Max payload size
+// exceeded") and the call would drop the moment two phones tried to
+// connect. 256 KB gives signaling generous headroom while the CallRoom
+// still validates every relayed message at 64 KB.
+const gameServer = new Server({
+  transport: new WebSocketTransport({ server: httpServer, maxPayload: 256 * 1024 }),
+});
 gameServer.define("town", TownRoom);
+gameServer.define("call", CallRoom).filterBy(["code"]);
 
 gameServer.listen(PORT).then(async () => {
   // Create THE room up front and pin it — clients join this id only.

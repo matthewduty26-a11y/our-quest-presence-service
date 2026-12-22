@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@colyseus/schema": "^4.0.7",
+    "@colyseus/ws-transport": "0.17.x",
     "@colyseus/sdk": "^0.17.43",
     "colyseus": "^0.17.0",
     "express": "^4.21.2"
