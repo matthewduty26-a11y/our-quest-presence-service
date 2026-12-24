@@ -295,6 +295,93 @@ class CallRoom extends Room {
   }
 }
 
+/* ---------------- Ring-a-friend invite lobby (Dec 24, 2026) ----------------
+   One shared room (filterBy "scope", every client sends scope "main").
+   People sit here under their door display name while the app is open.
+   An "invite" {id, to, code} is relayed to the ONE client registered
+   under that name (case-insensitive, first match) as "invite"
+   {id, from, code}; their "invite-reply" {id, accepted} comes back to
+   the inviter as "invite-result" {id, accepted, by}. Nothing is stored;
+   a restart just empties the lobby and clients rejoin on their own.
+   Names are display names, not verified accounts — first match wins,
+   stated plainly in the client (oq-invite.js). */
+const INVITE_TTL_MS = 45000;      // a pending invite dies on its own
+const INVITE_WINDOW_MS = 60000;   // rate-limit window per client
+const INVITE_MAX_PER_WINDOW = 6;  // ringing is for friends, not floods
+let liveLobbyClients = 0;
+
+class LobbyRoom extends Room {
+  onCreate(options) {
+    this.names = new Map();      // sessionId -> display name
+    this._clients = new Map();   // sessionId -> client
+    this.pending = new Map();    // inviteId -> { fromId, t }
+    this._inviteWindows = new Map();
+    liveLobbyClients = 0;
+
+    this.onMessage("invite", (client, msg) => {
+      if (!msg || typeof msg.to !== "string" || typeof msg.id !== "string") return;
+      const code = callCode(msg.code);
+      if (!code || !msg.id || msg.id.length > 40) return;
+      const now = Date.now();
+      let win = this._inviteWindows.get(client.sessionId);
+      if (!win || now - win.t >= INVITE_WINDOW_MS) { win = { t: now, n: 0 }; this._inviteWindows.set(client.sessionId, win); }
+      if (++win.n > INVITE_MAX_PER_WINDOW) return;
+      const want = msg.to.trim().toLowerCase().slice(0, 32);
+      let target = null;
+      this.names.forEach((name, id) => {
+        if (!target && id !== client.sessionId && name.toLowerCase() === want) target = this._clients.get(id) || null;
+      });
+      if (!target) {
+        this.send(client, "invite-result", { id: msg.id, accepted: false, why: "not-in-lobby" });
+        return;
+      }
+      this.pending.set(msg.id, { fromId: client.sessionId, t: now });
+      target.send("invite", { id: msg.id, from: this.names.get(client.sessionId) || "Guest", code });
+      console.log(`[lobby] invite ${client.sessionId} -> "${want}" (code "${code}")`);
+    });
+
+    this.onMessage("invite-reply", (client, msg) => {
+      if (!msg || typeof msg.id !== "string") return;
+      const p = this.pending.get(msg.id);
+      if (!p) return;
+      this.pending.delete(msg.id);
+      const inviter = this._clients.get(p.fromId);
+      if (inviter) inviter.send("invite-result", { id: msg.id, accepted: !!msg.accepted, by: this.names.get(client.sessionId) || "Guest" });
+    });
+
+    // Sweep dead invites so the map can't grow without bound.
+    this.clock.setInterval(() => {
+      const now = Date.now();
+      this.pending.forEach((p, id) => { if (now - p.t > INVITE_TTL_MS) this.pending.delete(id); });
+    }, 15000);
+
+    console.log(`[lobby] room created id=${this.roomId}`);
+  }
+
+  onJoin(client, options) {
+    this._clients.set(client.sessionId, client);
+    this.names.set(client.sessionId, callName(options && options.name));
+    liveLobbyClients = this.names.size;
+    console.log(`[lobby] join ${client.sessionId} "${this.names.get(client.sessionId)}" — ${this.names.size} in the lobby`);
+  }
+
+  onLeave(client) {
+    const name = this.names.get(client.sessionId);
+    this.names.delete(client.sessionId);
+    this._clients.delete(client.sessionId);
+    this._inviteWindows.delete(client.sessionId);
+    // Any invite this person sent dies with them.
+    this.pending.forEach((p, id) => { if (p.fromId === client.sessionId) this.pending.delete(id); });
+    liveLobbyClients = this.names.size;
+    console.log(`[lobby] leave ${client.sessionId} "${name || "?"}" — ${this.names.size} in the lobby`);
+  }
+
+  onDispose() {
+    liveLobbyClients = 0;
+    console.log(`[lobby] room disposed id=${this.roomId}`);
+  }
+}
+
 const app = express();
 app.use((_req, res, next) => { // the town page is served from another origin
   res.set("Access-Control-Allow-Origin", "*");
@@ -307,6 +394,7 @@ app.get("/health", (_req, res) => res.json({
   roomId: pinnedRoom ? pinnedRoom.roomId : null,
   walkers: pinnedRoom && pinnedRoom.state ? pinnedRoom.state.walkers.size : 0,
   callRooms: liveCallRooms,
+  lobbyClients: liveLobbyClients,
 }));
 app.get("/room", (_req, res) => {
   if (!pinnedRoom) { res.status(503).json({ ok: false, error: "town room not ready" }); return; }
@@ -325,6 +413,7 @@ const gameServer = new Server({
 });
 gameServer.define("town", TownRoom);
 gameServer.define("call", CallRoom).filterBy(["code"]);
+gameServer.define("lobby", LobbyRoom).filterBy(["scope"]);
 
 gameServer.listen(PORT).then(async () => {
   // Create THE room up front and pin it — clients join this id only.
